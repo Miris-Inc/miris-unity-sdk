@@ -5,22 +5,29 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using UnityEngine;
-using UnityEngine.SceneManagement;
+using UnityEngine.Events;
 
 namespace Miris.Runtime
 {
 
     /// <summary>
-    /// 
+    /// Streams one Miris asset into the scene. Set <see cref="m_assetId"/> and the stream
+    /// loads, decodes and renders the asset, in edit mode as well as play mode.
     /// </summary>
     [ExecuteInEditMode]
+    [DisallowMultipleComponent]
+    [AddComponentMenu("Miris/Stream")]
+    [HelpURL("https://docs.miris.com")]
     public class MirisStream : MonoBehaviour
     {
-        [SerializeField, Tooltip("Non-optional. The MirisStreamController governing this object.")]
-        public MirisStreamController m_streamController;
+        [NonSerialized]
+        internal MirisStreamController m_streamController;
 
         [Tooltip("The ID of the asset to be streamed.")]
         public string m_assetId = "";
+
+        [Tooltip("Viewer key for this asset. When set, it is used instead of the controller's, scene's or project's key.")]
+        public string m_viewerKey = "";
 
         // Debounce before demoting to Prefetch, to avoid thrashing near Opacity == 0.
         private const float c_prefetchDebounceSeconds = 0.1f;
@@ -32,6 +39,9 @@ namespace Miris.Runtime
         /// Tracks the previous asset id to handle changes 
         /// </summary>
         private string m_loadedAssetId = "";
+
+        // The viewer key m_loadedAssetId was loaded with.
+        private string m_loadedViewerKey = "";
 
         // Associated scene object.
         [NonSerialized]
@@ -49,10 +59,17 @@ namespace Miris.Runtime
         private Dictionary<int, MirisAssetRenderComponent> m_modelRootObjectIdToRenderComponent = new();
 
         [NonSerialized]
-        private bool m_firedLoadedActions = false;
+        private bool m_raisedLoaded = false;
+
+        // Unloaded pairs with LoadStarted, so it is raised at most once per load.
+        [NonSerialized]
+        internal bool m_raisedLoadStarted = false;
 
         [NonSerialized]
         internal StreamStatus m_status = StreamStatus.Unknown;
+
+        [NonSerialized]
+        private StreamStatus m_reportedStatus = StreamStatus.Unknown;
 
         // Last fetch mode applied; avoids redundant SetStreamFetchMode calls. See SyncFetchMode.
         [NonSerialized]
@@ -65,11 +82,56 @@ namespace Miris.Runtime
         // When true, fetch mode is always Regular regardless of opacity.
         public static bool PrefetchDisabledGlobally = false;
 
+        // The package version that removes the deprecated callback lists below.
+        private const string c_callbackListsRemovalVersion = "0.4.0";
+
+        [Obsolete("Subscribe to MirisStream.LoadStarted instead. Removed in " + c_callbackListsRemovalVersion + ".")]
         public List<Action> m_onLoadActions = new List<Action>();
+        [Obsolete("Subscribe to MirisStream.Loaded instead. Removed in " + c_callbackListsRemovalVersion + ".")]
         public List<Action> m_onLoadedActions = new List<Action>();
+        [Obsolete("Subscribe to MirisStream.Unloaded instead. Removed in " + c_callbackListsRemovalVersion + ".")]
         public List<Action> m_onUnloadedActions = new List<Action>();
 
+        [SerializeField, Tooltip("Invoked with the new status whenever the stream's status changes.")]
+        private UnityEvent<StreamStatus> m_onStatusChanged = new();
+
+        [SerializeField, Tooltip("Invoked once the stream first holds renderable data.")]
+        private UnityEvent m_onLoaded = new();
+
+        [SerializeField, Tooltip("Invoked when the stream's asset could not be resolved or loaded.")]
+        private UnityEvent m_onFailed = new();
+
         #region Public API
+
+        /// <summary>
+        /// Raised when a load starts: the asset ID is set and the controller is ready, but no
+        /// content has arrived yet.
+        /// </summary>
+        public event Action<MirisStream> LoadStarted;
+
+        /// <summary>
+        /// Raised once the stream first holds renderable data, so <see cref="GetWorldBounds"/>
+        /// is valid. Unloading re-arms it, so each new asset raises it again.
+        /// </summary>
+        public event Action<MirisStream> Loaded;
+
+        /// <summary>
+        /// Raised after the stream is unloaded and its render resources released.
+        /// </summary>
+        public event Action<MirisStream> Unloaded;
+
+        /// <summary>
+        /// Raised with the new status whenever <see cref="GetStatus"/> changes. Changes are noticed
+        /// in Update, so this fires on the first frame after the controller records one.
+        /// </summary>
+        public event Action<MirisStream, StreamStatus> StatusChanged;
+
+        /// <summary>
+        /// Raised when the status becomes <see cref="StreamStatus.Failed"/>: the asset could not be
+        /// resolved or loaded.
+        /// </summary>
+        public event Action<MirisStream> Failed;
+
         public float Opacity
         {
             get => m_opacity;
@@ -198,7 +260,7 @@ namespace Miris.Runtime
         /// GetModelRootObjectIds because that allocates, and a caller watching for new ModelRoots
         /// every frame only needs the count.
         /// </summary>
-        public int ModelRootCount => m_modelRootObjectIdToRenderComponent.Count;
+        internal int ModelRootCount => m_modelRootObjectIdToRenderComponent.Count;
 
         /// <summary>
         /// Scene object ids of the ModelRoots this stream has populated so far. An external renderer
@@ -206,7 +268,7 @@ namespace Miris.Runtime
         /// rather than to the stream, and one stream can populate more than one. Grows as the stream
         /// arrives, so callers should not cache it.
         /// </summary>
-        public int[] GetModelRootObjectIds()
+        internal int[] GetModelRootObjectIds()
         {
             return m_modelRootObjectIdToRenderComponent.Keys.ToArray();
         }
@@ -226,9 +288,9 @@ namespace Miris.Runtime
         #region MonoBehaviour
         protected async void OnEnable()
         {
-            if (m_streamController != null && m_streamController.isActiveAndEnabled)
+            RegisterController();
+            if (m_streamController != null)
             {
-                // Only run this after MirisStreamController.OnEnable() has been called
                 await LoadStream();
             }
         }
@@ -237,12 +299,11 @@ namespace Miris.Runtime
         {
             ClearRenderResources();
 
-            if (m_streamController != null && m_streamController.isActiveAndEnabled)
+            if (m_streamController != null && m_streamController == MirisStreamController.Current)
             {
-                // Prevent this from being run if MirisStreamController.OnDisable() has been already called.
                 UnloadStream();
-                DeregisterController();
             }
+            DeregisterController();
         }
 
         protected async void Update()
@@ -255,6 +316,7 @@ namespace Miris.Runtime
             }
 
             CheckForViewComponents();
+            ReportStatusChange();
             CheckDataLoaded();
             SyncFetchMode();
         }
@@ -312,14 +374,18 @@ namespace Miris.Runtime
 
             MirisDebug.Log($"Loading stream with asset {m_assetId}");
             m_loadedAssetId = m_assetId;
+            m_loadedViewerKey = m_viewerKey ?? "";
+            m_raisedLoadStarted = true;
 
-            // Invoke attempt load stream callbacks
+#pragma warning disable CS0618 // Deprecated callback lists still run until they are removed.
             foreach (Action action in m_onLoadActions)
             {
                 action.Invoke();
             }
+#pragma warning restore CS0618
+            LoadStarted?.Invoke(this);
 
-            m_streamController.AddStreamById(this, m_assetId);
+            m_streamController.AddStreamById(this, m_assetId, m_loadedViewerKey);
 
             // The octree always starts Regular; SyncFetchMode corrects it once one exists. Born
             // invisible skips the demote debounce, which is for mid-fade dips, not the initial state.
@@ -338,21 +404,67 @@ namespace Miris.Runtime
                 m_streamController.RemoveStream(this);
             }
             m_loadedAssetId = "";
+            m_loadedViewerKey = "";
             m_lastAppliedFetchMode = StreamFetchMode.Regular;
             m_zeroOpacitySeconds = 0f;
 
-            // Arm the loaded callbacks again so that the next asset fires them.
-            m_firedLoadedActions = false;
+            // Re-arm Loaded so that the next asset raises it.
+            m_raisedLoaded = false;
 
-            // Invoke unloaded stream ballbacks
+            // RemoveStream reset the status to Unknown. Announce it now: a disabled stream gets no
+            // further Update.
+            RaiseUnloadEvents();
+        }
+
+        internal void RaiseUnloadEvents()
+        {
+            ReportStatusChange();
+            RaiseUnloaded();
+        }
+
+        /// <summary>
+        /// Raises StatusChanged, and Failed on entering Failed, when the status differs from the
+        /// one last announced.
+        /// </summary>
+        internal void ReportStatusChange()
+        {
+            if (m_status == m_reportedStatus)
+            {
+                return;
+            }
+
+            m_reportedStatus = m_status;
+            StreamStatus status = m_status;
+
+            StatusChanged?.Invoke(this, status);
+            m_onStatusChanged.Invoke(status);
+
+            if (status == StreamStatus.Failed)
+            {
+                Failed?.Invoke(this);
+                m_onFailed.Invoke();
+            }
+        }
+
+        private void RaiseUnloaded()
+        {
+            if (!m_raisedLoadStarted)
+            {
+                return;
+            }
+
+            m_raisedLoadStarted = false;
+#pragma warning disable CS0618 // Deprecated callback lists still run until they are removed.
             foreach (Action action in m_onUnloadedActions)
             {
                 action.Invoke();
             }
+#pragma warning restore CS0618
+            Unloaded?.Invoke(this);
         }
 
         /// <summary>
-        /// Invokes the loaded callbacks the first time this stream holds renderable data.
+        /// Raises Loaded the first time this stream holds renderable data.
         ///
         /// There is no single point in the load path to hang this off: the controller
         /// creates render components and populates their data sources from its own
@@ -360,7 +472,7 @@ namespace Miris.Runtime
         /// </summary>
         private void CheckDataLoaded()
         {
-            if (m_firedLoadedActions)
+            if (m_raisedLoaded)
             {
                 return;
             }
@@ -372,15 +484,18 @@ namespace Miris.Runtime
                 return;
             }
 
-            m_firedLoadedActions = true;
+            m_raisedLoaded = true;
 
             m_streamController.OnStreamLoaded(this);
 
-            // Invoke loaded stream callbacks
+#pragma warning disable CS0618 // Deprecated callback lists still run until they are removed.
             foreach (Action action in m_onLoadedActions)
             {
                 action.Invoke();
             }
+#pragma warning restore CS0618
+            Loaded?.Invoke(this);
+            m_onLoaded.Invoke();
         }
 
         // Drives fetch mode from Opacity: >0 is Regular, 0 is Prefetch (debounced).
@@ -421,7 +536,7 @@ namespace Miris.Runtime
         }
 
         /// <summary>
-        /// Checks whether the asset id has changed, and reloads the
+        /// Checks whether the asset id or the loaded asset's viewer key has changed, and reloads the
         /// MirisStreamController if so.
         /// </summary>
         protected virtual async Task CheckContentChanged()
@@ -441,7 +556,9 @@ namespace Miris.Runtime
                 return;
             }
 
-            if (m_assetId != m_loadedAssetId)
+            // With nothing loaded, the next load reads the key anyway.
+            bool viewerKeyChanged = !string.IsNullOrEmpty(m_loadedAssetId) && (m_viewerKey ?? "") != m_loadedViewerKey;
+            if (m_assetId != m_loadedAssetId || viewerKeyChanged)
             {
                 UnloadStream();
                 await LoadStream();
@@ -449,28 +566,16 @@ namespace Miris.Runtime
         }
 
         /// <summary>
-        /// Finds a MirisStreamController to register with.
+        /// Registers with the running MirisStreamController, starting one if needed.
         /// </summary>
-        /// <exception cref="UnityException"></exception>
         private void RegisterController()
         {
-            if (m_streamController == null)
+            if (m_streamController != null && m_streamController == MirisStreamController.Current)
             {
-                // TODO: We should remove the FindObjectsByType invocation if we can, it's pretty expensive.
-                MirisStreamController[] streamControllers = FindObjectsByType<MirisStreamController>(FindObjectsSortMode.None);
-                if (streamControllers.Length == 1)
-                {
-                    m_streamController = streamControllers[0];
-                }
-                else if (streamControllers.Length == 0)
-                {
-                    throw new UnityException($"Unable to find a {nameof(MirisStreamController)}, please create one in scene '{SceneManager.GetActiveScene().name}'.");
-                }
-                else
-                {
-                    throw new UnityException($"Found {streamControllers.Length} {nameof(MirisStreamController)}s, please only have one in your scene.");
-                }
+                return;
             }
+
+            m_streamController = MirisStreamController.Instance;
         }
 
         /// <summary>
@@ -478,11 +583,6 @@ namespace Miris.Runtime
         /// </summary>
         private void DeregisterController()
         {
-            if (m_streamController == null)
-            {
-                return;
-            }
-
             m_streamController = null;
         }
 
@@ -509,7 +609,7 @@ namespace Miris.Runtime
 
         private void CheckForViewComponents()
         {
-            if (!IsLoaded() || m_firedLoadedActions
+            if (!IsLoaded() || m_raisedLoaded
                 || (m_defaultCameraObject != null && m_viewingVolumeObject != null))
             {
                 return;
@@ -541,13 +641,18 @@ namespace Miris.Runtime
         /// MirisStreamController.Teardown() when its own OnEnable/OnDisable cycle re-fires (e.g.
         /// Editor Undo) without this MirisStream's OnDisable running in lockstep -- otherwise this
         /// stream keeps render components bound to the controller's now-destroyed Client.
+        /// Raises nothing: the controller calls <see cref="RaiseUnloadEvents"/> once its teardown is
+        /// done, so a throwing handler cannot leave it half finished.
         /// </summary>
         internal void ForceUnload()
         {
             ClearRenderResources();
             m_loadedAssetId = "";
+            m_loadedViewerKey = "";
             m_lastAppliedFetchMode = StreamFetchMode.Regular;
             m_zeroOpacitySeconds = 0f;
+
+            m_raisedLoaded = false;
         }
     }
 }
