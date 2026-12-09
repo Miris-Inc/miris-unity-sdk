@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a bug.
+assignees:
+  - jmaglione-miris
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. v0.9.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, and host application version where relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      render: shell
