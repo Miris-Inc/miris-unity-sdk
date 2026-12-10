@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a bug.
+labels:
+  - bug
+assignees:
+  - jmaglione-miris
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown for Miris SDK Core in the Unity Package Manager.
+      placeholder: e.g. 2026.10.37983652776
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, and host application version where relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Remove API keys and other secrets before pasting.
+      render: shell

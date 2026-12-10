@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Anything that isn't a bug
+    url: https://github.com/Miris-Inc/miris-unity-sdk#support
+    about: Email support@miris.com.
