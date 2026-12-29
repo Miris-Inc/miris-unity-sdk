@@ -33,6 +33,8 @@ namespace Miris.Editor
             public string content_type;
         }
 
+        private const float InstallButtonHeightPixels = 28f;
+
         // Path constants
         private const string SaveRoot = "Assets/Plugins";
         private const string MirisFolder = "Assets/Plugins/Miris";
@@ -50,7 +52,7 @@ namespace Miris.Editor
         // Config for fetching repo
         private static readonly string artifactName = "UnitySDK";
         private static string owner = "miris-inc";
-        private static string repo = "MirisSDK";
+        private static string repo = "miris-unity-sdk";
         private static string tag = $"{artifactName}@v0.0.9";
         private static string githubToken = ""; // optional
         private static bool hideToken = true;
@@ -98,7 +100,7 @@ namespace Miris.Editor
         private static Release loadedRelease;
         private static Vector2 scroll;
 
-        [MenuItem("Tools/Miris/Platform Downloader")]
+        [MenuItem("Miris/Platform Downloader", false, 1)]
         public static void Open() => GetWindow<MirisReleaseDownloader>("Miris Platform Downloader");
         
 #if !MIRIS_INTERNAL
@@ -120,6 +122,8 @@ namespace Miris.Editor
             //InstallSelected();
         }
 #endif
+
+        private static string LoadButtonLabel() => expressInstall ? $"Install {tag}" : $"Load Release {tag}";
 
         private void OnEnable()
         {
@@ -144,13 +148,7 @@ namespace Miris.Editor
 
                 using (new EditorGUI.DisabledScope(string.IsNullOrEmpty(owner) || string.IsNullOrEmpty(repo) || string.IsNullOrEmpty(tag)))
                 {
-                    string label = $"Load Release {tag}";
-                    if (expressInstall)
-                    {
-                        label = $"Install {tag}";
-                    }
-                    
-                    if (GUILayout.Button(label))
+                    if (GUILayout.Button(LoadButtonLabel()))
                     {
                         LoadReleaseByTag();
                         // When this button is clicked, select all platforms by default
@@ -159,6 +157,9 @@ namespace Miris.Editor
                         {
                             InstallSelected();
                         }
+                        // The dialogs, progress bars and asset refresh above interrupt this GUI pass,
+                        // so end it here instead of closing the open layout groups.
+                        GUIUtility.ExitGUI();
                     }
                 }
             }
@@ -180,7 +181,7 @@ namespace Miris.Editor
             if (loadedRelease == null)
             {
                 DrawInstalledSummaryOnly();
-                EditorGUILayout.HelpBox("Enter Owner/Repo/Tag, then click 'Load Release by Tag'.", MessageType.Info);
+                EditorGUILayout.HelpBox($"Enter Owner, Repo and Tag, then click '{LoadButtonLabel()}'.", MessageType.Info);
                 return;
             }
 
@@ -196,9 +197,10 @@ namespace Miris.Editor
 
                 using (new EditorGUI.DisabledScope(!AnySelectedWithAssets()))
                 {
-                    if (GUILayout.Button("Install Selected", GUILayout.Height(28)))
+                    if (GUILayout.Button("Install Selected", GUILayout.Height(InstallButtonHeightPixels)))
                     {
                         InstallSelected();
+                        GUIUtility.ExitGUI();
                     }
                 }
             }
